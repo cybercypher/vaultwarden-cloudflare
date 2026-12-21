@@ -18,9 +18,14 @@ use crate::util;
 
 const ATTACHMENT_TOKEN_SECS: i64 = 300;
 
-/// Ciphers the user (?1) can see, optionally narrowed to one cipher (?2).
-fn scope() -> String {
-    format!("SELECT uuid FROM ciphers WHERE {} AND (?2 IS NULL OR uuid = ?2)", cipher_filter("?1", Level::Read))
+/// Whether the user (?1) can see the cipher in column `column`, optionally narrowed to one cipher (?2).
+/// Checked row by row from the small table the column belongs to. Collecting the visible ciphers
+/// first would read the whole ciphers table again for every table, and D1 free allows 5M rows a day.
+fn visible(column: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM ciphers WHERE uuid = {column} AND (?2 IS NULL OR uuid = ?2) AND {})",
+        cipher_filter("?1", Level::Read)
+    )
 }
 
 /// What a user may do with one cipher; the loosest of its collections wins.
@@ -107,12 +112,12 @@ impl Views {
         let params = [db::val(user_uuid), db::val_opt(&only.map(str::to_string))];
         let mut views = Views::default();
 
-        let scope = scope();
         let folders: Vec<Pair> = db::query_all(
             d1,
             &format!(
                 "SELECT fc.cipher_uuid, fc.folder_uuid AS value FROM folders_ciphers fc \
-                 JOIN folders f ON f.uuid = fc.folder_uuid WHERE f.user_uuid = ?1 AND fc.cipher_uuid IN ({scope})"
+                 JOIN folders f ON f.uuid = fc.folder_uuid WHERE f.user_uuid = ?1 AND {}",
+                visible("fc.cipher_uuid")
             ),
             &params,
         )
@@ -122,7 +127,8 @@ impl Views {
         let favorites: Vec<Pair> = db::query_all(
             d1,
             &format!(
-                "SELECT cipher_uuid, user_uuid AS value FROM favorites WHERE user_uuid = ?1 AND cipher_uuid IN ({scope})"
+                "SELECT cipher_uuid, user_uuid AS value FROM favorites WHERE user_uuid = ?1 AND {}",
+                visible("cipher_uuid")
             ),
             &params,
         )
@@ -168,7 +174,7 @@ impl Views {
         }
 
         let attachments: Vec<AttachmentRow> =
-            db::query_all(d1, &format!("SELECT * FROM attachments WHERE cipher_uuid IN ({scope})"), &params).await?;
+            db::query_all(d1, &format!("SELECT * FROM attachments WHERE {}", visible("cipher_uuid")), &params).await?;
         for att in attachments {
             views.attachments.entry(att.cipher_uuid.clone()).or_default().push(att);
         }
@@ -176,7 +182,8 @@ impl Views {
         let archives: Vec<Pair> = db::query_all(
             d1,
             &format!(
-                "SELECT cipher_uuid, archived_at AS value FROM archives WHERE user_uuid = ?1 AND cipher_uuid IN ({scope})"
+                "SELECT cipher_uuid, archived_at AS value FROM archives WHERE user_uuid = ?1 AND {}",
+                visible("cipher_uuid")
             ),
             &params,
         )

@@ -100,8 +100,9 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 /// The user behind a request that may change what clients sync.
 fn vault_changer(req: &Request, env: &Env, path: &str, method: &Method) -> Option<String> {
     let writes = matches!(method, Method::Post | Method::Put | Method::Delete | Method::Patch);
-    let unrelated = ["/api/devices/", "/api/auth-requests", "/api/two-factor", "/api/collect"];
-    if !writes || !path.starts_with("/api/") || unrelated.iter().any(|p| path.starts_with(p)) {
+    // Only what a sync returns. Account changes move the revision date in their own handlers.
+    let synced = ["/api/ciphers", "/api/folders", "/api/organizations", "/api/sends"];
+    if !writes || !synced.iter().any(|p| path.starts_with(p)) {
         return None;
     }
     let domain = env.var("DOMAIN").map(|v| v.to_string()).unwrap_or_default();
