@@ -5,6 +5,7 @@
 //! Bitwarden clients connect via SignalR MessagePack protocol.
 
 use rmpv::Value as MpValue;
+use serde_json::{json, Value};
 use worker::*;
 
 // SignalR protocol constants
@@ -71,6 +72,23 @@ fn serialize_msgpack(val: &MpValue) -> Vec<u8> {
 
     len_buf.append(&mut buf);
     len_buf
+}
+
+/// Message for the anonymous hub, where a device waits for its "log in with device" answer.
+pub fn create_anonymous_response(request_id: &str, user_id: &str) -> Vec<u8> {
+    let text = |v: &str| MpValue::String(v.into());
+    serialize_msgpack(&MpValue::Array(vec![
+        1.into(),
+        MpValue::Map(vec![]),
+        MpValue::Nil,
+        // Misspelled on purpose: the Bitwarden clients listen for exactly this name.
+        "AuthRequestResponseRecieved".into(),
+        MpValue::Array(vec![MpValue::Map(vec![
+            ("Type".into(), (UpdateType::AuthRequestResponse as i32).into()),
+            ("Payload".into(), MpValue::Map(vec![("Id".into(), text(request_id)), ("UserId".into(), text(user_id))])),
+            ("UserId".into(), text(user_id)),
+        ])]),
+    ]))
 }
 
 /// Build payload for cipher updates
@@ -224,6 +242,11 @@ pub async fn notify_cipher_update(
     let payload = cipher_update_payload(cipher_id, user_id, org_id, &now);
     let msg = create_update(ut, payload, acting_device_id);
     let _ = send_notification(env, user_id, &msg).await;
+    if org_id.is_none() {
+        let data = json!({"id": cipher_id, "userId": user_id, "organizationId": Value::Null,
+                          "collectionIds": Value::Null, "revisionDate": crate::util::format_date(&now)});
+        crate::push::send(env, user_id, acting_device_id, ut as i32, data, false).await;
+    }
 
     // If org cipher, notify all org members
     if let Some(oid) = org_id {
@@ -262,16 +285,20 @@ pub async fn notify_folder_update(
     user_id: &str,
     acting_device_id: Option<&str>,
 ) {
-    let payload = folder_update_payload(folder_id, user_id, &crate::util::now_utc());
-    let msg = create_update(ut, payload, acting_device_id);
+    let now = crate::util::now_utc();
+    let msg = create_update(ut, folder_update_payload(folder_id, user_id, &now), acting_device_id);
     let _ = send_notification(env, user_id, &msg).await;
+    let data = json!({"id": folder_id, "userId": user_id, "revisionDate": crate::util::format_date(&now)});
+    crate::push::send(env, user_id, acting_device_id, ut as i32, data, false).await;
 }
 
 /// Convenience: send a send update notification
 
 /// Convenience: send logout notification to a user
 pub async fn notify_logout(env: &Env, user_id: &str, acting_device_id: Option<&str>) {
-    let payload = user_update_payload(user_id, &crate::util::now_utc());
-    let msg = create_update(UpdateType::LogOut, payload, acting_device_id);
+    let now = crate::util::now_utc();
+    let msg = create_update(UpdateType::LogOut, user_update_payload(user_id, &now), acting_device_id);
     let _ = send_notification(env, user_id, &msg).await;
+    let data = json!({"userId": user_id, "date": crate::util::format_date(&now)});
+    crate::push::send(env, user_id, acting_device_id, UpdateType::LogOut as i32, data, true).await;
 }

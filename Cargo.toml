@@ -34,6 +34,9 @@ rand = "0.8"
 base64 = "0.22"
 data-encoding = "2"
 hex = "0.4"
+# WebAuthn: ECDSA P-256 signatures and CBOR
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+ciborium = "0.2"
 
 # Date/Time
 chrono = { version = "0.4", default-features = false, features = ["serde", "wasmbind", "clock"] }

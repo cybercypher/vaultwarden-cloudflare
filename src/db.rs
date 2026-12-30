@@ -27,7 +27,19 @@ pub async fn execute(db: &D1Database, query: &str, params: &[JsValue]) -> Result
     Ok(())
 }
 
-/// Execute a batch of D1 statements in a transaction.
+/// Execute a batch of D1 statements in a transaction. Counts as one query against the plan limit.
+pub async fn batch(db: &D1Database, statements: Vec<(&str, Vec<JsValue>)>) -> Result<()> {
+    if statements.is_empty() {
+        return Ok(());
+    }
+    let prepared = statements
+        .into_iter()
+        .map(|(query, params)| db.prepare(query).bind(&params))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| Error::internal(format!("D1 bind error: {e}")))?;
+    db.batch(prepared).await.map_err(|e| Error::internal(format!("D1 batch error: {e}")))?;
+    Ok(())
+}
 
 /// Helper to convert a value to JsValue for D1 bind parameters.
 pub fn val(v: &str) -> JsValue {

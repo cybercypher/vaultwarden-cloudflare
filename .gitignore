@@ -20,6 +20,11 @@ web-vault/tmp/
 
 # Cloudflare
 .wrangler/
+# Your own deployment values (domain, resource IDs, mail address)
+wrangler.local.toml
 
 # Node
 node_modules/
+
+# Private keys
+*.pem

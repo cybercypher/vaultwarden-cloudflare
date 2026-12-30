@@ -141,10 +141,7 @@ pub async fn post_kdf(mut req: Request, env: &Env) -> Result<Response> {
     }
 
     // Update KDF settings
-    let new_master_password_hash = body["newMasterPasswordHash"]
-        .as_str()
-        .ok_or_else(|| Error::bad_request("newMasterPasswordHash is required"))?;
-    let key = body["key"].as_str().ok_or_else(|| Error::bad_request("key is required"))?;
+    let (new_master_password_hash, key) = new_credentials(&body, &user)?;
 
     let server_iterations: u32 =
         env.var("PASSWORD_ITERATIONS").map(|v| v.to_string().parse().unwrap_or(600000)).unwrap_or(600000);
@@ -152,20 +149,53 @@ pub async fn post_kdf(mut req: Request, env: &Env) -> Result<Response> {
     user.set_password(new_master_password_hash, user.password_hint.clone(), server_iterations);
     user.akey = key.to_string();
 
-    if let Some(kdf) = body["kdf"].as_i64() {
-        user.client_kdf_type = kdf as i32;
+    // Newer clients nest the settings, older ones send them flat.
+    let kdf = if body["unlockData"]["kdf"].is_object() {
+        &body["unlockData"]["kdf"]
+    } else {
+        &body
+    };
+    let field = |a: &str, b: &str| kdf[a].as_i64().or_else(|| kdf[b].as_i64()).map(|v| v as i32);
+    let kdf_type = field("kdfType", "kdf").ok_or_else(|| Error::bad_request("kdf is required"))?;
+    let iterations = field("iterations", "kdfIterations").ok_or_else(|| Error::bad_request("iterations required"))?;
+    let memory = field("memory", "kdfMemory");
+    let parallelism = field("parallelism", "kdfParallelism");
+    let valid = match kdf_type {
+        0 => iterations >= 100_000,
+        1 => iterations >= 1 && memory.is_some_and(|m| m >= 15) && parallelism.is_some_and(|p| p >= 1),
+        _ => false,
+    };
+    if !valid {
+        return Err(Error::bad_request("Invalid KDF settings"));
     }
-    if let Some(iter) = body["kdfIterations"].as_i64() {
-        user.client_kdf_iter = iter as i32;
-    }
-    user.client_kdf_memory = body["kdfMemory"].as_i64().map(|v| v as i32);
-    user.client_kdf_parallelism = body["kdfParallelism"].as_i64().map(|v| v as i32);
+    user.client_kdf_type = kdf_type;
+    user.client_kdf_iter = iterations;
+    user.client_kdf_memory = memory;
+    user.client_kdf_parallelism = parallelism;
 
     user.security_stamp = crate::util::get_uuid();
     user.updated_at = crate::util::now_utc();
     user.save(&d1).await?;
+    crate::models::Device::delete_all_by_user(&user.uuid, &d1).await?;
 
     Response::ok("").map_err(|e| Error::internal(e.to_string()))
+}
+
+/// New password hash and wrapped user key, from either request shape.
+fn new_credentials<'a>(body: &'a Value, user: &User) -> Result<(&'a str, &'a str)> {
+    let (authentication, unlock) = (&body["authenticationData"], &body["unlockData"]);
+    if authentication.is_object() && unlock.is_object() {
+        let salt_matches = |v: &Value| v["salt"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&user.email));
+        if !salt_matches(authentication) || !salt_matches(unlock) || authentication["kdf"] != unlock["kdf"] {
+            return Err(Error::bad_request("Invalid master password unlock data"));
+        }
+    }
+    let hash = authentication["masterPasswordAuthenticationHash"].as_str().or(body["newMasterPasswordHash"].as_str());
+    let key = unlock["masterKeyWrappedUserKey"].as_str().or(body["key"].as_str());
+    match (hash, key) {
+        (Some(hash), Some(key)) if !hash.is_empty() && !key.is_empty() => Ok((hash, key)),
+        _ => Err(Error::bad_request("newMasterPasswordHash and key are required")),
+    }
 }
 
 /// POST /api/accounts/password
@@ -184,10 +214,7 @@ pub async fn post_password(mut req: Request, env: &Env) -> Result<Response> {
         return Err(Error::bad_request("Invalid password"));
     }
 
-    let new_hash = body["newMasterPasswordHash"]
-        .as_str()
-        .ok_or_else(|| Error::bad_request("newMasterPasswordHash is required"))?;
-    let key = body["key"].as_str().ok_or_else(|| Error::bad_request("key is required"))?;
+    let (new_hash, key) = new_credentials(&body, &user)?;
 
     let server_iterations: u32 =
         env.var("PASSWORD_ITERATIONS").map(|v| v.to_string().parse().unwrap_or(600000)).unwrap_or(600000);
@@ -198,9 +225,7 @@ pub async fn post_password(mut req: Request, env: &Env) -> Result<Response> {
     user.security_stamp = crate::util::get_uuid();
     user.updated_at = crate::util::now_utc();
     user.save(&d1).await?;
-
-    // Invalidate all devices except current (forces re-login)
-    // The security stamp change will invalidate existing JWTs on validation
+    crate::models::Device::delete_all_by_user(&user.uuid, &d1).await?;
 
     Response::ok("").map_err(|e| Error::internal(e.to_string()))
 }
@@ -244,6 +269,7 @@ pub async fn post_security_stamp(mut req: Request, env: &Env) -> Result<Response
     user.security_stamp = crate::util::get_uuid();
     user.updated_at = crate::util::now_utc();
     user.save(&d1).await?;
+    crate::models::Device::delete_all_by_user(&user.uuid, &d1).await?;
 
     Response::ok("").map_err(|e| Error::internal(e.to_string()))
 }
@@ -322,14 +348,23 @@ pub async fn get_devices(req: Request, env: &Env) -> Result<Response> {
     Response::from_json(&response).map_err(|e| Error::internal(e.to_string()))
 }
 
+/// GET /api/devices/identifier/:id
+pub async fn get_device(req: Request, env: &Env, identifier: &str) -> Result<Response> {
+    let claims = auth::get_auth_user(&req, &get_domain(env), env)?;
+    let d1 = env.d1("DB").map_err(|e| Error::internal(e.to_string()))?;
+    let devices = crate::models::Device::find_by_user(&claims.sub, &d1).await?;
+    let device = devices.iter().find(|d| d.uuid == identifier).ok_or_else(|| Error::not_found("Device not found"))?;
+    Response::from_json(&device.to_json()).map_err(|e| Error::internal(e.to_string()))
+}
+
 /// GET /api/collections
 pub async fn get_collections(req: Request, env: &Env) -> Result<Response> {
     let domain = get_domain(env);
     let claims = auth::get_auth_user(&req, &domain, env)?;
     let d1 = env.d1("DB").map_err(|e| Error::internal(e.to_string()))?;
 
-    let collections = crate::models::Collection::find_by_user(&claims.sub, &d1).await?;
-    let collection_list: Vec<Value> = collections.iter().map(|c| c.to_json()).collect();
+    let collections = crate::access::collections(&claims.sub, None, &d1).await?;
+    let collection_list: Vec<Value> = collections.iter().filter(|c| c.assigned != 0).map(|c| c.to_json()).collect();
 
     let response = serde_json::json!({
         "data": collection_list,

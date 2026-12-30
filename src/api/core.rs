@@ -35,8 +35,14 @@ pub fn config(env: &Env) -> Result<Response> {
             "sso": Value::Null,
             "cloudRegion": Value::Null,
         },
+        // Default push technology of self-hosted servers: the notification websocket.
+        "push": {"pushTechnology": 0, "vapidPublicKey": Value::Null},
         "featureStates": {
             "flexible-collections-v-1": true,
+        },
+        // The web vault hides "Create account" from this flag.
+        "settings": {
+            "disableUserRegistration": env.var("SIGNUPS_ALLOWED").is_ok_and(|v| v.to_string() != "true"),
         },
         "object": "config",
     });

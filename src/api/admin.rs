@@ -30,6 +30,24 @@ fn verify_admin_token(req: &Request, env: &Env) -> Result<()> {
     Err(Error::unauthorized("Invalid admin token"))
 }
 
+/// GET /admin - the management page. Only served when an admin token is configured.
+pub fn page(env: &Env) -> Result<Response> {
+    if env.secret("ADMIN_TOKEN").is_err() {
+        return Err(Error::not_found("Admin panel is disabled"));
+    }
+    let mut response =
+        Response::from_html(include_str!("../admin.html")).map_err(|e| Error::internal(e.to_string()))?;
+    let headers = response.headers_mut();
+    let _ = headers.set(
+        "Content-Security-Policy",
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; \
+         form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    );
+    let _ = headers.set("Referrer-Policy", "no-referrer");
+    let _ = headers.set("Cache-Control", "no-store");
+    Ok(response)
+}
+
 /// POST /admin (login with admin token)
 pub async fn admin_login(mut req: Request, env: &Env) -> Result<Response> {
     let body: Value = req.json().await.map_err(|e| Error::bad_request(e.to_string()))?;
@@ -112,6 +130,7 @@ pub async fn disable_user(req: Request, env: &Env, user_id: &str) -> Result<Resp
     .await?;
 
     // Force logout
+    crate::models::Device::delete_all_by_user(user_id, &d1).await?;
     crate::notifications::notify_logout(env, user_id, None).await;
 
     Response::ok("").map_err(|e| Error::internal(e.to_string()))
@@ -145,6 +164,7 @@ pub async fn deauth_user(req: Request, env: &Env, user_id: &str) -> Result<Respo
     )
     .await?;
 
+    crate::models::Device::delete_all_by_user(user_id, &d1).await?;
     crate::notifications::notify_logout(env, user_id, None).await;
 
     Response::ok("").map_err(|e| Error::internal(e.to_string()))
@@ -156,6 +176,7 @@ pub async fn remove_2fa(req: Request, env: &Env, user_id: &str) -> Result<Respon
     let d1 = env.d1("DB").map_err(|e| Error::internal(e.to_string()))?;
 
     db::execute(&d1, "DELETE FROM twofactor WHERE user_uuid = ?1", &[db::val(user_id)]).await?;
+    crate::api::policies::enforce_two_factor(user_id, &d1).await?;
 
     Response::ok("").map_err(|e| Error::internal(e.to_string()))
 }
@@ -386,6 +407,7 @@ pub async fn delete_organization(req: Request, env: &Env, org_id: &str) -> Resul
         "DELETE FROM ciphers WHERE organization_uuid = ?1",
         "DELETE FROM users_organizations WHERE org_uuid = ?1",
         "DELETE FROM organization_api_key WHERE org_uuid = ?1",
+        "DELETE FROM event WHERE org_uuid = ?1",
         "DELETE FROM organizations WHERE uuid = ?1",
     ] {
         let _ = db::execute(&d1, q, &[db::val(org_id)]).await;

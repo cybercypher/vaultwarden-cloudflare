@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use worker::D1Database;
 
+use crate::access::{cipher_filter, Level};
 use crate::db;
 use crate::error::Result;
 use crate::util;
@@ -63,7 +64,6 @@ impl Cipher {
             "name": self.name,
             "notes": self.notes,
             "fields": fields,
-            "data": data,
             "favorite": favorite,
             "passwordHistory": password_history,
             "key": self.akey,
@@ -76,6 +76,7 @@ impl Cipher {
             "collectionIds": [],
             "edit": true,
             "viewPassword": true,
+            "permissions": {"delete": true, "restore": true},
             "object": "cipherDetails",
         });
 
@@ -88,7 +89,7 @@ impl Cipher {
             5 => "sshKey",
             _ => "unknown",
         };
-        json[type_key] = data.clone();
+        json[type_key] = type_data(self.atype, data);
 
         json
     }
@@ -98,14 +99,19 @@ impl Cipher {
     // =========================================================================
 
     pub async fn save(&self, d1: &D1Database) -> Result<()> {
-        db::execute(
-            d1,
+        let (query, params) = self.save_statement();
+        db::execute(d1, query, &params).await
+    }
+
+    /// The write of `save`, for use in a batch.
+    pub fn save_statement(&self) -> (&'static str, Vec<wasm_bindgen::JsValue>) {
+        (
             "INSERT OR REPLACE INTO ciphers (
                 uuid, created_at, updated_at, user_uuid, organization_uuid,
                 akey, atype, name, notes, fields, data,
                 password_history, deleted_at, reprompt
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            &[
+            vec![
                 db::val(&self.uuid),
                 db::val(&self.created_at),
                 db::val(&self.updated_at),
@@ -122,41 +128,22 @@ impl Cipher {
                 db::val_opt_i32(self.reprompt),
             ],
         )
-        .await
     }
 
     pub async fn find_by_uuid(uuid: &str, d1: &D1Database) -> Result<Option<Cipher>> {
         db::query_one(d1, "SELECT * FROM ciphers WHERE uuid = ?1", &[db::val(uuid)]).await
     }
 
-    /// Find all ciphers owned by a user (personal + org), including deleted.
+    /// Every cipher the user can see (personal and organization), including deleted.
     pub async fn find_by_user(user_uuid: &str, d1: &D1Database) -> Result<Vec<Cipher>> {
-        db::query_all(
-            d1,
-            "SELECT c.* FROM ciphers c
-             WHERE c.user_uuid = ?1
-             UNION
-             SELECT c.* FROM ciphers c
-             INNER JOIN users_organizations uo ON c.organization_uuid = uo.org_uuid
-             WHERE uo.user_uuid = ?1 AND uo.status = 2",
-            &[db::val(user_uuid)],
-        )
-        .await
+        let query = format!("SELECT * FROM ciphers WHERE {}", cipher_filter("?1", Level::Read));
+        db::query_all(d1, &query, &[db::val(user_uuid)]).await
     }
 
     /// Find all non-deleted ciphers visible to a user (for list endpoints).
     pub async fn find_by_user_visible(user_uuid: &str, d1: &D1Database) -> Result<Vec<Cipher>> {
-        db::query_all(
-            d1,
-            "SELECT c.* FROM ciphers c
-             WHERE c.user_uuid = ?1 AND c.deleted_at IS NULL
-             UNION
-             SELECT c.* FROM ciphers c
-             INNER JOIN users_organizations uo ON c.organization_uuid = uo.org_uuid
-             WHERE uo.user_uuid = ?1 AND uo.status = 2 AND c.deleted_at IS NULL",
-            &[db::val(user_uuid)],
-        )
-        .await
+        let query = format!("SELECT * FROM ciphers WHERE deleted_at IS NULL AND {}", cipher_filter("?1", Level::Read));
+        db::query_all(d1, &query, &[db::val(user_uuid)]).await
     }
 
     /// Find all ciphers in the user's trash.
@@ -192,6 +179,7 @@ impl Cipher {
         db::execute(d1, "DELETE FROM folders_ciphers WHERE cipher_uuid = ?1", &[db::val(uuid)]).await?;
         db::execute(d1, "DELETE FROM ciphers_collections WHERE cipher_uuid = ?1", &[db::val(uuid)]).await?;
         db::execute(d1, "DELETE FROM favorites WHERE cipher_uuid = ?1", &[db::val(uuid)]).await?;
+        db::execute(d1, "DELETE FROM archives WHERE cipher_uuid = ?1", &[db::val(uuid)]).await?;
         db::execute(d1, "DELETE FROM attachments WHERE cipher_uuid = ?1", &[db::val(uuid)]).await?;
         db::execute(d1, "DELETE FROM ciphers WHERE uuid = ?1", &[db::val(uuid)]).await
     }
@@ -199,26 +187,6 @@ impl Cipher {
     /// Check if user owns this cipher directly (personal vault).
     pub fn is_owned_by_user(&self, user_uuid: &str) -> bool {
         self.user_uuid.as_deref() == Some(user_uuid)
-    }
-
-    /// Check if user owns or has organization access to this cipher.
-    /// Must call with D1 for org membership lookup.
-    pub async fn is_accessible_to_user(&self, user_uuid: &str, d1: &D1Database) -> crate::error::Result<bool> {
-        // Personal cipher: direct ownership
-        if self.user_uuid.as_deref() == Some(user_uuid) {
-            return Ok(true);
-        }
-        // Organization cipher: check confirmed membership
-        if let Some(org_uuid) = &self.organization_uuid {
-            let member: Option<serde_json::Value> = crate::db::query_one(
-                d1,
-                "SELECT uuid FROM users_organizations WHERE user_uuid = ?1 AND org_uuid = ?2 AND status = 2",
-                &[crate::db::val(user_uuid), crate::db::val(org_uuid)],
-            )
-            .await?;
-            return Ok(member.is_some());
-        }
-        Ok(false)
     }
 }
 
@@ -257,4 +225,31 @@ impl Favorite {
             .await
         }
     }
+}
+
+/// The per-type object, with the fixups upstream applies because the mobile and desktop apps
+/// reject the whole sync over one malformed item.
+fn type_data(atype: i32, data: Value) -> Value {
+    let mut data = if data.is_object() {
+        data
+    } else {
+        serde_json::json!({})
+    };
+    if atype == 1 {
+        // Some clients read the first address from `uri`.
+        let mut first = Value::Null;
+        if let Some(uris) = data["uris"].as_array_mut() {
+            for uri in uris.iter_mut() {
+                if let Some(text) = uri["match"].as_str() {
+                    uri["match"] = text.parse::<u8>().map_or(Value::Null, Value::from);
+                }
+            }
+            first = uris.first().map_or(Value::Null, |u| u["uri"].clone());
+        }
+        data["uri"] = first;
+    }
+    if atype == 2 && !data["type"].is_number() {
+        data = serde_json::json!({"type": 0});
+    }
+    data
 }

@@ -323,7 +323,7 @@ do_deploy() {
   fi
 
   echo ""
-  echo -e "${BOLD}── Step 2/7: Write wrangler.toml ──${NC}"
+  echo -e "${BOLD}── Step 2/7: Write wrangler.local.toml ──${NC}"
   echo ""
 
   # Build the SSO vars section
@@ -338,18 +338,21 @@ SSO_AUTHORITY = \"${SSO_AUTHORITY}\""
     MAILGUN_VAR="MAILGUN_DOMAIN = \"${MAILGUN_DOMAIN}\""
   fi
 
-  cat > wrangler.toml << TOMLEOF
+  cat > wrangler.local.toml << TOMLEOF
 name = "${WORKER_NAME}"
 main = "build/worker/shim.mjs"
 compatibility_date = "2024-12-01"
 
 [build]
-command = "cargo install -q worker-build && worker-build --release"
+command = "cargo install -q worker-build --version ~0.7 && worker-build --release"
+
+[triggers]
+crons = ["0 */6 * * *"]
 
 [vars]
 DOMAIN = "${DOMAIN}"
 SIGNUPS_ALLOWED = "${SIGNUPS_ALLOWED}"
-PASSWORD_ITERATIONS = "600000"
+PASSWORD_ITERATIONS = "100"
 ACCESS_TOKEN_VALIDITY = "7200"
 REFRESH_TOKEN_VALIDITY_DAYS = "30"
 MAIL_ENABLED = "${MAIL_ENABLED}"
@@ -376,12 +379,12 @@ bindings = [
 
 [[migrations]]
 tag = "v1"
-new_classes = ["NotificationHub"]
+new_sqlite_classes = ["NotificationHub"]
 TOMLEOF
 
   # Add R2 binding if using R2 for file storage
   if [ "$FILE_STORAGE" = "r2" ]; then
-    cat >> wrangler.toml << TOMLEOF
+    cat >> wrangler.local.toml << TOMLEOF
 
 [[r2_buckets]]
 binding = "ATTACHMENTS"
@@ -391,7 +394,7 @@ TOMLEOF
 
   # Add send_email binding if using Cloudflare Email Workers
   if [ "$USE_CF_EMAIL" = true ]; then
-    cat >> wrangler.toml << 'TOMLEOF'
+    cat >> wrangler.local.toml << 'TOMLEOF'
 
 [[send_email]]
 name = "SEND_EMAIL"
@@ -400,7 +403,7 @@ TOMLEOF
 
   # Add custom domain route if configured
   if [ -n "$CUSTOM_DOMAIN" ]; then
-    cat >> wrangler.toml << TOMLEOF
+    cat >> wrangler.local.toml << TOMLEOF
 
 [env.production]
 routes = [
@@ -410,18 +413,20 @@ TOMLEOF
   fi
 
   # Clean up empty lines from optional vars
-  sed -i '/^$/d' wrangler.toml
+  sed -i '/^$/d' wrangler.local.toml
   # Re-add a blank line before each section
-  sed -i '/^\[/i\\' wrangler.toml
+  sed -i '/^\[/i\\' wrangler.local.toml
 
-  ok "wrangler.toml written"
+  ok "wrangler.local.toml written (ignored by git)"
 
   echo ""
   echo -e "${BOLD}── Step 3/7: Run D1 Migration ──${NC}"
   echo ""
 
   info "Applying database schema..."
-  npx wrangler d1 execute "$WORKER_NAME" --file=migrations/0001_initial.sql --remote 2>&1 | tail -3
+  for migration in migrations/*.sql; do
+    npx wrangler d1 execute "$WORKER_NAME" --file="$migration" --remote -c wrangler.local.toml 2>&1 | tail -3
+  done
   ok "Database schema applied"
 
   echo ""
@@ -431,21 +436,21 @@ TOMLEOF
   # Generate RSA key
   info "Generating RSA private key..."
   RSA_KEY=$(openssl genrsa 2048 2>/dev/null)
-  echo "$RSA_KEY" | npx wrangler secret put RSA_PRIVATE_KEY_PEM 2>&1 | tail -1
+  echo "$RSA_KEY" | npx wrangler secret put -c wrangler.local.toml RSA_PRIVATE_KEY_PEM 2>&1 | tail -1
   ok "RSA_PRIVATE_KEY_PEM set"
 
   if [ -n "$ADMIN_TOKEN" ]; then
-    echo "$ADMIN_TOKEN" | npx wrangler secret put ADMIN_TOKEN 2>&1 | tail -1
+    echo "$ADMIN_TOKEN" | npx wrangler secret put -c wrangler.local.toml ADMIN_TOKEN 2>&1 | tail -1
     ok "ADMIN_TOKEN set"
   fi
 
   if [ "$HAS_MAIL_API_KEY" = true ] && [ -n "$MAIL_API_KEY" ]; then
-    echo "$MAIL_API_KEY" | npx wrangler secret put MAIL_API_KEY 2>&1 | tail -1
+    echo "$MAIL_API_KEY" | npx wrangler secret put -c wrangler.local.toml MAIL_API_KEY 2>&1 | tail -1
     ok "MAIL_API_KEY set"
   fi
 
   if [ -n "$SSO_CLIENT_SECRET" ]; then
-    echo "$SSO_CLIENT_SECRET" | npx wrangler secret put SSO_CLIENT_SECRET 2>&1 | tail -1
+    echo "$SSO_CLIENT_SECRET" | npx wrangler secret put -c wrangler.local.toml SSO_CLIENT_SECRET 2>&1 | tail -1
     ok "SSO_CLIENT_SECRET set"
   fi
 
@@ -462,7 +467,7 @@ TOMLEOF
   echo ""
 
   info "Deploying to Cloudflare Workers..."
-  DEPLOY_OUTPUT=$(npx wrangler deploy 2>&1)
+  DEPLOY_OUTPUT=$(npx wrangler deploy -c wrangler.local.toml 2>&1)
   WORKER_URL=$(echo "$DEPLOY_OUTPUT" | grep -oP 'https://[^\s]+\.workers\.dev' | head -1 || echo "$DOMAIN")
   echo "$DEPLOY_OUTPUT" | tail -5
   ok "Worker deployed: ${WORKER_URL}"

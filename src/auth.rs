@@ -1,60 +1,45 @@
 #![allow(dead_code)]
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use rsa::pkcs8::DecodePrivateKey;
-use rsa::sha2::Sha256;
-use rsa::{
-    pkcs1v15::{SigningKey, VerifyingKey},
-    RsaPrivateKey, RsaPublicKey,
-};
+use hmac::{Hmac, Mac};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use signature::{SignatureEncoding, Signer, Verifier};
+use sha2::Sha256;
 use worker::Env;
 
 use crate::error::{Error, Result};
 
-const JWT_HEADER_B64: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9";
-// = base64url({"alg":"RS256","typ":"JWT"})
+const JWT_HEADER_B64: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+// = base64url({"alg":"HS256","typ":"JWT"})
 
-/// Load RSA private key from Cloudflare secret.
-/// Handles both literal newlines and escaped \n in the PEM string,
-/// and both PKCS#1 (BEGIN RSA PRIVATE KEY) and PKCS#8 (BEGIN PRIVATE KEY) formats.
-fn get_private_key(env: &Env) -> Result<RsaPrivateKey> {
-    let raw_pem = env
+/// HMAC keyed with the RSA_PRIVATE_KEY_PEM secret. RSA signing costs more CPU than the
+/// Workers Free plan allows, and only this server ever verifies these tokens.
+/// The secret keeps its old name so existing setups need no change.
+fn get_mac(env: &Env) -> Result<Hmac<Sha256>> {
+    let secret = env
         .secret("RSA_PRIVATE_KEY_PEM")
         .map_err(|_| Error::internal("RSA_PRIVATE_KEY_PEM secret not set"))?
         .to_string();
-    // Handle escaped newlines from environment variables
-    let pem = raw_pem.replace("\\n", "\n");
-
-    // Try PKCS#8 first, then PKCS#1
-    RsaPrivateKey::from_pkcs8_pem(&pem)
-        .or_else(|_| {
-            use rsa::pkcs1::DecodeRsaPrivateKey;
-            RsaPrivateKey::from_pkcs1_pem(&pem)
-        })
-        .map_err(|e| Error::internal(format!("Invalid RSA key: {e}")))
+    if secret.len() < 32 {
+        return Err(Error::internal("RSA_PRIVATE_KEY_PEM secret is too short"));
+    }
+    Hmac::<Sha256>::new_from_slice(secret.as_bytes()).map_err(|e| Error::internal(format!("Invalid token key: {e}")))
 }
 
-/// Encode a JWT with RS256.
+/// Encode a JWT with HS256.
 pub fn encode_jwt<T: Serialize>(claims: &T, env: &Env) -> Result<String> {
-    let private_key = get_private_key(env)?;
-    let signing_key = SigningKey::<Sha256>::new(private_key);
-
+    let mut mac = get_mac(env)?;
     let payload = serde_json::to_vec(claims).map_err(|e| Error::internal(format!("JWT serialize: {e}")))?;
     let payload_b64 = URL_SAFE_NO_PAD.encode(&payload);
     let signing_input = format!("{JWT_HEADER_B64}.{payload_b64}");
 
-    let signature = signing_key.sign(signing_input.as_bytes());
-    let sig_b64 = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+    mac.update(signing_input.as_bytes());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
 
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 
-/// Decode and verify a JWT with RS256.
+/// Decode and verify a JWT with HS256.
 pub fn decode_jwt<T: DeserializeOwned>(token: &str, issuer: &str, env: &Env) -> Result<T> {
-    let private_key = get_private_key(env)?;
-    let public_key = RsaPublicKey::from(&private_key);
-    let verifying_key = VerifyingKey::<Sha256>::new(public_key);
+    let mut mac = get_mac(env)?;
 
     let token = token.replace(char::is_whitespace, "");
     let parts: Vec<&str> = token.split('.').collect();
@@ -66,18 +51,15 @@ pub fn decode_jwt<T: DeserializeOwned>(token: &str, issuer: &str, env: &Env) -> 
     let signing_input = format!("{}.{}", parts[0], parts[1]);
     let sig_bytes =
         URL_SAFE_NO_PAD.decode(parts[2]).map_err(|_| Error::unauthorized("Invalid token signature encoding"))?;
-    let signature = rsa::pkcs1v15::Signature::try_from(sig_bytes.as_slice())
-        .map_err(|_| Error::unauthorized("Invalid signature"))?;
-    verifying_key
-        .verify(signing_input.as_bytes(), &signature)
-        .map_err(|_| Error::unauthorized("Token signature verification failed"))?;
+    mac.update(signing_input.as_bytes());
+    mac.verify_slice(&sig_bytes).map_err(|_| Error::unauthorized("Token signature verification failed"))?;
 
     // Decode payload
     let payload_bytes =
         URL_SAFE_NO_PAD.decode(parts[1]).map_err(|_| Error::unauthorized("Invalid token payload encoding"))?;
     let claims: T = serde_json::from_slice(&payload_bytes).map_err(|_| Error::unauthorized("Invalid token payload"))?;
 
-    // Verify header matches expected RS256
+    // Verify header matches expected HS256
     if parts[0] != JWT_HEADER_B64 {
         return Err(Error::unauthorized("Invalid token algorithm"));
     }
@@ -219,16 +201,14 @@ pub fn get_auth_user(req: &worker::Request, domain: &str, env: &Env) -> Result<L
     decode_login(token, domain, env)
 }
 
-/// Validate that the security stamp in the JWT matches the user's current stamp.
-/// Call this after get_auth_user when you need to ensure the token hasn't been
-/// invalidated by a password change or security stamp rotation.
-pub async fn validate_security_stamp(claims: &LoginJwtClaims, d1: &worker::D1Database) -> Result<()> {
-    let user: Option<crate::models::User> =
-        crate::db::query_one(d1, "SELECT * FROM users WHERE uuid = ?1", &[crate::db::val(&claims.sub)]).await?;
+/// Validate that the token's user still exists, is enabled, and has not rotated the
+/// security stamp (password change, KDF change, or deauthorization).
+pub async fn validate_session(claims: &LoginJwtClaims, d1: &worker::D1Database) -> Result<()> {
+    let user = crate::models::User::find_by_uuid(&claims.sub, d1)
+        .await?
+        .ok_or_else(|| Error::unauthorized("User not found"))?;
 
-    let user = user.ok_or_else(|| Error::unauthorized("User not found"))?;
-
-    if user.security_stamp != claims.sstamp {
+    if user.enabled == 0 || user.security_stamp != claims.sstamp {
         return Err(Error::unauthorized("Token has been invalidated. Please login again."));
     }
     Ok(())

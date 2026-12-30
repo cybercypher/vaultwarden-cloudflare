@@ -10,8 +10,14 @@ use crate::error::{Error, Result};
 use crate::models::User;
 use crate::util;
 
+use super::otp_providers::{self, DUO_TYPE, YUBIKEY_TYPE};
+use super::webauthn;
+
 const TOTP_TYPE: i32 = 0; // Authenticator = 0
 const EMAIL_TYPE: i32 = 1; // Email = 1
+const REMEMBER_PROVIDER: i32 = 5;
+const RECOVERY_PROVIDER: i32 = 8;
+const REMEMBER_DAYS: i64 = 30;
 
 // ============================================================================
 // TOTP Implementation (RFC 6238)
@@ -71,7 +77,8 @@ fn base32_decode(data: &str) -> Option<Vec<u8>> {
     Some(result)
 }
 
-fn verify_totp(secret: &str, code: &str, time_step: u64) -> bool {
+/// The time step the code belongs to, if it is valid.
+fn verify_totp(secret: &str, code: &str, time_step: u64) -> Option<u64> {
     // Allow 1 time step of drift in either direction
     let now = chrono::Utc::now().timestamp() as u64;
     for offset in [-1i64, 0, 1] {
@@ -92,12 +99,12 @@ fn verify_totp(secret: &str, code: &str, time_step: u64) -> bool {
 
                 let expected = format!("{:06}", otp_code % 1_000_000);
                 if crate::crypto::ct_eq(&expected, code) {
-                    return true;
+                    return Some(counter);
                 }
             }
         }
     }
-    false
+    None
 }
 
 // ============================================================================
@@ -118,9 +125,12 @@ pub async fn get_twofactor(req: Request, env: &Env) -> Result<Response> {
         enabled: i32,
     }
 
-    let factors: Vec<TF> =
-        db::query_all(&d1, "SELECT uuid, atype, enabled FROM twofactor WHERE user_uuid = ?1", &[db::val(&claims.sub)])
-            .await?;
+    let factors: Vec<TF> = db::query_all(
+        &d1,
+        "SELECT uuid, atype, enabled FROM twofactor WHERE user_uuid = ?1 AND atype < 1000",
+        &[db::val(&claims.sub)],
+    )
+    .await?;
 
     let factor_list: Vec<Value> = factors
         .iter()
@@ -190,12 +200,9 @@ pub async fn activate_authenticator(mut req: Request, env: &Env) -> Result<Respo
     let token = body["token"].as_str().ok_or_else(|| Error::bad_request("token required"))?;
 
     // Verify the TOTP token matches the key
-    if !verify_totp(key, token, 30) {
+    if verify_totp(key, token, 30).is_none() {
         return Err(Error::bad_request("Invalid TOTP token. Make sure your authenticator app is set up correctly."));
     }
-
-    // Generate recovery code
-    let recover = crypto::get_random_string_alphanum(32);
 
     // Upsert twofactor record
     let tf_uuid = util::get_uuid();
@@ -212,9 +219,7 @@ pub async fn activate_authenticator(mut req: Request, env: &Env) -> Result<Respo
     )
     .await?;
 
-    // Store recovery code on user
-    db::execute(&d1, "UPDATE users SET totp_recover = ?1 WHERE uuid = ?2", &[db::val(&recover), db::val(&claims.sub)])
-        .await?;
+    ensure_recovery_code(&claims.sub, &d1).await?;
 
     let response = json!({
         "enabled": true,
@@ -241,6 +246,7 @@ pub async fn disable_twofactor(mut req: Request, env: &Env) -> Result<Response> 
         &[db::val(&claims.sub), db::val_i32(tf_type)],
     )
     .await?;
+    crate::api::policies::enforce_two_factor(&claims.sub, &d1).await?;
 
     let response = json!({
         "enabled": false,
@@ -248,6 +254,26 @@ pub async fn disable_twofactor(mut req: Request, env: &Env) -> Result<Response> 
         "object": "twoFactorProvider",
     });
     Response::from_json(&response).map_err(|e| Error::internal(e.to_string()))
+}
+
+/// DELETE /api/two-factor/authenticator
+pub async fn disable_authenticator(mut req: Request, env: &Env) -> Result<Response> {
+    let domain = get_domain(env);
+    let claims = auth::get_auth_user(&req, &domain, env)?;
+    let d1 = env.d1("DB").map_err(|e| Error::internal(e.to_string()))?;
+
+    let body: Value = req.json().await.map_err(|e| Error::bad_request(e.to_string()))?;
+    verify_password_from_body(&body, &claims.sub, &d1).await?;
+
+    db::execute(
+        &d1,
+        "DELETE FROM twofactor WHERE user_uuid = ?1 AND atype = ?2",
+        &[db::val(&claims.sub), db::val_i32(TOTP_TYPE)],
+    )
+    .await?;
+    crate::api::policies::enforce_two_factor(&claims.sub, &d1).await?;
+
+    Ok(Response::from_json(&json!({"enabled": false, "type": TOTP_TYPE, "object": "twoFactorProvider"}))?)
 }
 
 /// POST /api/two-factor/get-recover
@@ -343,6 +369,7 @@ pub async fn activate_email(mut req: Request, env: &Env) -> Result<Response> {
         &[db::val(&tf_uuid), db::val(&claims.sub), db::val_i32(EMAIL_TYPE), db::val(email)],
     )
     .await?;
+    ensure_recovery_code(&claims.sub, &d1).await?;
 
     let response = json!({
         "email": email,
@@ -359,7 +386,17 @@ pub async fn send_email_login(mut req: Request, env: &Env) -> Result<Response> {
     let body: Value = req.json().await.map_err(|e| Error::bad_request(e.to_string()))?;
     let email = body["email"].as_str().ok_or_else(|| Error::bad_request("email required"))?;
 
-    let user = User::find_by_email(email, &d1).await?.ok_or_else(|| Error::not_found("User not found"))?;
+    let password_hash =
+        body["masterPasswordHash"].as_str().ok_or_else(|| Error::bad_request("masterPasswordHash required"))?;
+
+    let limit_key = crate::rate_limit::login_key(email);
+    crate::rate_limit::hit(&d1, &limit_key).await?;
+    let user = match User::find_by_email(email, &d1).await? {
+        Some(user) if user.check_valid_password(password_hash) => user,
+        _ => return Err(Error::bad_request("Username or password is incorrect.")),
+    };
+    // Not `clear`: that would let someone who knows the password reset the 2FA guess counter.
+    crate::rate_limit::refund(&d1, &limit_key).await;
 
     // Check if email 2FA is enabled
     #[derive(serde::Deserialize)]
@@ -374,7 +411,7 @@ pub async fn send_email_login(mut req: Request, env: &Env) -> Result<Response> {
     .await?;
 
     if let Some(tf) = tf {
-        let token = crypto::get_random_string_alphanum(6).to_uppercase();
+        let token = email_code();
 
         // Store in KV with 15-minute expiration
         let kv = env.kv("KV").map_err(|e| Error::internal(e.to_string()))?;
@@ -399,9 +436,13 @@ pub async fn send_email(mut req: Request, env: &Env) -> Result<Response> {
     let d1 = env.d1("DB").map_err(|e| Error::internal(e.to_string()))?;
 
     let body: Value = req.json().await.map_err(|e| Error::bad_request(e.to_string()))?;
+    verify_password_from_body(&body, &claims.sub, &d1).await?;
     let email = body["email"].as_str().ok_or_else(|| Error::bad_request("email required"))?;
+    if !crate::mail::can_send(env) {
+        return Err(Error::bad_request("Email is not configured on this server"));
+    }
 
-    let token = crypto::get_random_string_alphanum(6).to_uppercase();
+    let token = email_code();
 
     let kv = env.kv("KV").map_err(|e| Error::internal(e.to_string()))?;
     kv.put(&format!("2fa_email_{}_{}", claims.sub, email), &token)
@@ -411,7 +452,7 @@ pub async fn send_email(mut req: Request, env: &Env) -> Result<Response> {
         .await
         .map_err(|e| Error::internal(e.to_string()))?;
 
-    let _ = crate::mail::send_2fa_token(env, email, &token).await;
+    crate::mail::send_2fa_token(env, email, &token).await?;
 
     Response::ok("").map_err(|e| Error::internal(e.to_string()))
 }
@@ -430,107 +471,182 @@ pub fn get_device_verification_settings() -> Result<Response> {
 // 2FA Verification for Login Flow
 // ============================================================================
 
-/// Check if user has any 2FA enabled, and if so verify the provided token.
-/// Returns Ok(true) if 2FA is not required or verification passed.
-/// Returns Err if 2FA is required but token is missing/invalid.
-pub async fn verify_2fa(
-    user_uuid: &str,
-    two_factor_token: Option<&str>,
-    two_factor_provider: Option<i32>,
-    two_factor_remember: Option<&str>,
+/// What the token request said about two-factor login.
+pub struct Attempt<'a> {
+    pub token: Option<&'a str>,
+    pub provider: Option<i32>,
+    pub remember: bool,
+    pub device: &'a str,
+    /// client_id of the app logging in; Duo sends the user back to it.
+    pub client: &'a str,
+}
+
+#[derive(serde::Deserialize)]
+struct Factor {
+    atype: i32,
+    data: String,
+}
+
+pub async fn ensure_recovery_code(user_uuid: &str, d1: &worker::D1Database) -> Result<()> {
+    let code = crypto::get_random_string_alphanum(32);
+    db::execute(
+        d1,
+        "UPDATE users SET totp_recover = ?1 WHERE uuid = ?2 AND totp_recover IS NULL",
+        &[db::val(&code), db::val(user_uuid)],
+    )
+    .await
+}
+
+/// Tied to the security stamp, so "log out everywhere" also forgets remembered devices.
+fn remember_issuer(user: &User, env: &Env) -> String {
+    format!("{}|2faremember|{}", get_domain(env), user.security_stamp)
+}
+
+fn remember_token(user: &User, device: &str, env: &Env) -> Result<String> {
+    let now = chrono::Utc::now().timestamp();
+    auth::encode_jwt(
+        &auth::TwoFactorRememberClaims {
+            nbf: now,
+            exp: now + REMEMBER_DAYS * 86_400,
+            iss: remember_issuer(user, env),
+            sub: user.uuid.clone(),
+            device: device.to_string(),
+        },
+        env,
+    )
+}
+
+/// The "two factor required" answer that makes clients show their second-factor screen.
+async fn challenge_error(
+    user: &User,
+    factors: &[Factor],
+    attempt: &Attempt<'_>,
     d1: &worker::D1Database,
     env: &Env,
-) -> Result<bool> {
-    // Check if user has any 2FA enabled
-    #[derive(serde::Deserialize)]
-    struct TF {
-        atype: i32,
-        data: String,
+) -> Result<Error> {
+    let mut providers = serde_json::Map::new();
+    for factor in factors {
+        let details = match factor.atype {
+            EMAIL_TYPE => json!({"Email": obscure_email(&factor.data)}),
+            webauthn::TYPE => webauthn::login_options(&user.uuid, d1, env).await?,
+            YUBIKEY_TYPE => otp_providers::yubikey_details(&factor.data),
+            DUO_TYPE => otp_providers::duo_details(&factor.data, user, attempt.client, attempt.device, d1, env).await?,
+            _ => Value::Null,
+        };
+        providers.insert(factor.atype.to_string(), details);
     }
-    let factors: Vec<TF> = db::query_all(
+    Ok(Error::with_body(
+        json!({
+            "error": "invalid_grant",
+            "error_description": "Two factor required.",
+            "TwoFactorProviders": factors.iter().map(|f| f.atype.to_string()).collect::<Vec<_>>(),
+            "TwoFactorProviders2": providers,
+            "MasterPasswordPolicy": {"Object": "masterPasswordPolicy"},
+        }),
+        400,
+    ))
+}
+
+fn obscure_email(email: &str) -> String {
+    let (name, domain) = email.split_once('@').unwrap_or((email, ""));
+    let shown: String = name.chars().take(2).collect();
+    format!("{shown}***@{domain}")
+}
+
+/// Check the second factor, if the user has one.
+/// Returns a "remember this device" token when the client asked for one.
+pub async fn verify_2fa(
+    user: &User,
+    attempt: Attempt<'_>,
+    d1: &worker::D1Database,
+    env: &Env,
+) -> Result<Option<String>> {
+    let factors: Vec<Factor> = db::query_all(
         d1,
-        "SELECT atype, data FROM twofactor WHERE user_uuid = ?1 AND enabled = 1",
-        &[db::val(user_uuid)],
+        "SELECT atype, data FROM twofactor WHERE user_uuid = ?1 AND enabled = 1 AND atype < 1000",
+        &[db::val(&user.uuid)],
     )
     .await?;
 
     if factors.is_empty() {
-        return Ok(true); // No 2FA enabled
+        return Ok(None);
     }
 
-    // Check remember token
-    if let Some(remember) = two_factor_remember {
-        if !remember.is_empty() {
-            // Verify remember token JWT
-            let domain = env.var("DOMAIN").map(|v| v.to_string()).unwrap_or_default();
-            if auth::decode_jwt::<auth::TwoFactorRememberClaims>(remember, &format!("{domain}|2faremember"), env)
-                .is_ok()
-            {
-                return Ok(true);
+    let Some(token) = attempt.token else {
+        return Err(challenge_error(user, &factors, &attempt, d1, env).await?);
+    };
+    let provider = attempt.provider.unwrap_or(TOTP_TYPE);
+    let factor = factors.iter().find(|f| f.atype == provider);
+
+    match (provider, factor) {
+        (REMEMBER_PROVIDER, _) => {
+            let claims = auth::decode_jwt::<auth::TwoFactorRememberClaims>(token, &remember_issuer(user, env), env);
+            if claims.is_ok_and(|c| c.sub == user.uuid && c.device == attempt.device) {
+                return Ok(None);
+            }
+            // Expired or revoked: ask for the second factor again.
+            return Err(challenge_error(user, &factors, &attempt, d1, env).await?);
+        }
+        (RECOVERY_PROVIDER, _) => {
+            let entered = token.replace(' ', "").to_lowercase();
+            let matches = user.totp_recover.as_ref().is_some_and(|code| crypto::ct_eq(code.to_lowercase(), &entered));
+            if !matches {
+                return Err(Error::bad_request("Recovery code is incorrect."));
+            }
+            db::batch(
+                d1,
+                vec![
+                    ("DELETE FROM twofactor WHERE user_uuid = ?1", vec![db::val(&user.uuid)]),
+                    ("UPDATE users SET totp_recover = NULL WHERE uuid = ?1", vec![db::val(&user.uuid)]),
+                ],
+            )
+            .await?;
+            crate::api::policies::enforce_two_factor(&user.uuid, d1).await?;
+            return Ok(None);
+        }
+        (TOTP_TYPE, Some(tf)) => {
+            let step = verify_totp(&tf.data, token, 30).ok_or_else(|| Error::bad_request("Invalid TOTP token"))?;
+            // Each code works once: only a later time step than the last one is taken.
+            let fresh: Option<Value> = db::query_one(
+                d1,
+                "UPDATE twofactor SET last_used = ?1
+                 WHERE user_uuid = ?2 AND atype = ?3 AND last_used < ?1 RETURNING uuid",
+                &[db::val_i64(step as i64), db::val(&user.uuid), db::val_i32(TOTP_TYPE)],
+            )
+            .await?;
+            if fresh.is_none() {
+                return Err(Error::bad_request("Invalid TOTP token"));
             }
         }
+        (EMAIL_TYPE, Some(tf)) => {
+            let kv = env.kv("KV").map_err(|e| Error::internal(e.to_string()))?;
+            let key = format!("2fa_email_{}_{}", user.uuid, tf.data);
+            let stored = kv.get(&key).text().await.map_err(|e| Error::internal(e.to_string()))?;
+            if !stored.is_some_and(|s| crypto::ct_eq(s, token)) {
+                return Err(Error::bad_request("Invalid email token"));
+            }
+            let _ = kv.delete(&key).await;
+        }
+        (webauthn::TYPE, Some(_)) => webauthn::verify_login(&user.uuid, token, d1, env).await?,
+        (YUBIKEY_TYPE, Some(tf)) => otp_providers::verify_yubikey(&tf.data, token, env).await?,
+        (DUO_TYPE, Some(tf)) => otp_providers::verify_duo(&tf.data, user, token, attempt.device, d1, env).await?,
+        _ => return Err(Error::bad_request("Unsupported 2FA provider")),
     }
 
-    let token = two_factor_token.ok_or_else(|| {
-        Error::new(
-            json!({
-                "error": "invalid_grant",
-                "error_description": "Two factor required.",
-                "TwoFactorProviders": factors.iter().map(|f| f.atype).collect::<Vec<_>>(),
-                "TwoFactorProviders2": {},
-                "MasterPasswordPolicy": {},
-            })
-            .to_string(),
-            400,
-        )
-    })?;
-
-    let provider = two_factor_provider.unwrap_or(0);
-
-    match provider {
-        0 => {
-            // TOTP authenticator
-            let totp_factor = factors.iter().find(|f| f.atype == TOTP_TYPE);
-            if let Some(tf) = totp_factor {
-                if verify_totp(&tf.data, token, 30) {
-                    // Update last_used
-                    let now = chrono::Utc::now().timestamp();
-                    let _ = db::execute(
-                        d1,
-                        "UPDATE twofactor SET last_used = ?1 WHERE user_uuid = ?2 AND atype = ?3",
-                        &[db::val_i64(now), db::val(user_uuid), db::val_i32(TOTP_TYPE)],
-                    )
-                    .await;
-                    return Ok(true);
-                }
-            }
-            Err(Error::bad_request("Invalid TOTP token"))
-        }
-        1 => {
-            // Email
-            let email_factor = factors.iter().find(|f| f.atype == EMAIL_TYPE);
-            if let Some(tf) = email_factor {
-                let kv = env.kv("KV").map_err(|e| Error::internal(e.to_string()))?;
-                let stored = kv
-                    .get(&format!("2fa_email_{}_{}", user_uuid, tf.data))
-                    .text()
-                    .await
-                    .map_err(|e| Error::internal(e.to_string()))?;
-                if stored.as_ref().map(|s| crate::crypto::ct_eq(s, token)).unwrap_or(false) {
-                    // Delete used token
-                    let _ = kv.delete(&format!("2fa_email_{}_{}", user_uuid, tf.data)).await;
-                    return Ok(true);
-                }
-            }
-            Err(Error::bad_request("Invalid email token"))
-        }
-        _ => Err(Error::bad_request("Unsupported 2FA provider")),
+    if attempt.remember {
+        return Ok(Some(remember_token(user, attempt.device, env)?));
     }
+    Ok(None)
 }
 
 // ============================================================================
 // Helpers
 // ============================================================================
+
+fn email_code() -> String {
+    let random = u32::from_be_bytes(crypto::get_random_bytes::<4>());
+    format!("{:06}", random % 1_000_000)
+}
 
 async fn verify_password_from_body(body: &Value, user_uuid: &str, d1: &worker::D1Database) -> Result<()> {
     let hash = body["masterPasswordHash"].as_str().ok_or_else(|| Error::bad_request("masterPasswordHash required"))?;

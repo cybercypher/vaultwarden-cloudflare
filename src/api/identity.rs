@@ -1,13 +1,17 @@
 use serde_json::{json, Value};
 use worker::{D1Database, Env, Request, Response};
 
+use crate::api::auth_requests::AuthRequest;
+use crate::api::events::{self, Actor};
 use crate::auth;
 use crate::error::{Error, Result};
 use crate::models::{Device, User};
+use crate::rate_limit;
 
 /// POST /identity/connect/token
 /// Handles password, refresh_token, and client_credentials grants.
 pub async fn login(mut req: Request, env: &Env) -> Result<Response> {
+    let client_ip = rate_limit::client_ip(&req);
     let body = req.text().await.map_err(|e| Error::bad_request(format!("Failed to read body: {e}")))?;
     let params: std::collections::HashMap<String, String> =
         serde_urlencoded::from_str(&body).map_err(|e| Error::bad_request(format!("Invalid form data: {e}")))?;
@@ -17,7 +21,7 @@ pub async fn login(mut req: Request, env: &Env) -> Result<Response> {
     let domain = get_domain(env);
 
     match grant_type {
-        "password" => password_login(&params, &d1, env, &domain).await,
+        "password" => password_login(&params, &d1, env, &domain, &client_ip).await,
         "refresh_token" => refresh_login(&params, &d1, env, &domain).await,
         "client_credentials" => api_key_login(&params, &d1, env, &domain).await,
         "authorization_code" => {
@@ -48,21 +52,15 @@ async fn password_login(
     d1: &D1Database,
     env: &Env,
     domain: &str,
+    client_ip: &str,
 ) -> Result<Response> {
     let username = params.get("username").ok_or_else(|| Error::bad_request("username required"))?;
     let password = params.get("password").ok_or_else(|| Error::bad_request("password required"))?;
 
-    // Rate limiting: max 10 failed attempts per email per 15 minutes
-    if let Ok(kv) = env.kv("KV") {
-        let key = format!("ratelimit_login_{}", username.to_lowercase());
-        if let Ok(Some(count_str)) = kv.get(&key).text().await {
-            if let Ok(count) = count_str.parse::<u32>() {
-                if count >= 10 {
-                    return Err(Error::new("Too many login attempts. Try again later.", 429));
-                }
-            }
-        }
-    }
+    // Max 10 password or 2FA attempts per email per 15 minutes
+    let limit_key = rate_limit::login_key(username);
+    rate_limit::hit(d1, &limit_key).await?;
+
     let client_id = params.get("client_id").map(|s| s.as_str()).unwrap_or("web");
     let device_identifier =
         params.get("deviceIdentifier").ok_or_else(|| Error::bad_request("deviceIdentifier required"))?;
@@ -78,29 +76,54 @@ async fn password_login(
         return Err(Error::bad_request("This user has been disabled."));
     }
 
-    // Verify password
-    if !user.check_valid_password(password) {
-        // Increment rate limit counter on failure
-        if let Ok(kv) = env.kv("KV") {
-            let key = format!("ratelimit_login_{}", username.to_lowercase());
-            let count: u32 = kv.get(&key).text().await.ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let _ = kv
-                .put(&key, &(count + 1).to_string())
-                .map(|p| p.expiration_ttl(900)) // 15 minute window
-                .ok();
-            if let Some(p) = kv.put(&key, &(count + 1).to_string()).ok() {
-                let _ = p.expiration_ttl(900).execute().await;
-            }
+    let account = Actor::device(env, &user.uuid, device_type, client_ip);
+
+    // Verify the password, or the access code of an approved "log in with device" request
+    let auth_request = match params.get("authRequest") {
+        Some(id) => Some(
+            AuthRequest::find(id, d1)
+                .await?
+                .filter(|r| r.allows_login(&user.uuid, password, client_ip))
+                .ok_or_else(|| Error::bad_request("Username or access code is incorrect."))?,
+        ),
+        None if user.check_valid_password(password) => None,
+        None => {
+            account.account(d1, events::USER_FAILED_LOGIN).await;
+            return Err(Error::bad_request("Username or password is incorrect."));
         }
-        return Err(Error::bad_request("Username or password is incorrect."));
-    }
+    };
 
     // Verify 2FA if enabled
-    let two_factor_token = params.get("twoFactorToken").map(|s| s.as_str());
-    let two_factor_provider = params.get("twoFactorProvider").and_then(|s| s.parse::<i32>().ok());
-    let two_factor_remember = params.get("twoFactorRemember").map(|s| s.as_str());
-    crate::api::twofactor::verify_2fa(&user.uuid, two_factor_token, two_factor_provider, two_factor_remember, d1, env)
-        .await?;
+    let attempt = crate::api::twofactor::Attempt {
+        token: params.get("twoFactorToken").map(|s| s.as_str()),
+        provider: params.get("twoFactorProvider").and_then(|s| s.parse().ok()),
+        remember: params.get("twoFactorRemember").is_some_and(|s| s == "1"),
+        device: device_identifier,
+        client: client_id,
+    };
+    let guessed = attempt.token.is_some();
+    let remember_token = match crate::api::twofactor::verify_2fa(&user, attempt, d1, env).await {
+        Ok(token) => token,
+        Err(e) => {
+            // A request without a token is the normal "2FA required" prompt, not a guess.
+            if !guessed {
+                rate_limit::refund(d1, &limit_key).await;
+            } else {
+                account.account(d1, events::USER_FAILED_2FA).await;
+            }
+            return Err(e);
+        }
+    };
+
+    // Marked only after 2FA, so that the 2FA prompt does not use the request up.
+    if let Some(request) = auth_request {
+        if !request.mark_used(d1).await? {
+            return Err(Error::bad_request("Username or access code is incorrect."));
+        }
+    }
+
+    rate_limit::clear(d1, &limit_key).await;
+    account.account(d1, events::USER_LOGGED_IN).await;
 
     // Find or create device
     let mut device = match Device::find_by_uuid_and_user(device_identifier, &user.uuid, d1).await? {
@@ -141,13 +164,14 @@ async fn password_login(
     let access_token = auth::encode_jwt(&access_claims, env)?;
     let refresh_token = auth::encode_jwt(&refresh_claims, env)?;
 
-    let response = json!({
+    let mut response = json!({
         "access_token": access_token,
         "expires_in": access_validity,
         "token_type": "Bearer",
         "refresh_token": refresh_token,
         "Key": user.akey,
         "PrivateKey": user.private_key,
+        "AccountKeys": user.account_keys_json(),
         "Kdf": user.client_kdf_type,
         "KdfIterations": user.client_kdf_iter,
         "KdfMemory": user.client_kdf_memory,
@@ -158,9 +182,14 @@ async fn password_login(
         "unofficialServer": true,
         "UserDecryptionOptions": {
             "hasMasterPassword": true,
+            "masterPasswordUnlock": user.master_password_unlock_json(),
             "object": "userDecryptionOptions"
         }
     });
+
+    if let Some(token) = remember_token {
+        response["TwoFactorToken"] = json!(token);
+    }
 
     Response::from_json(&response).map_err(|e| Error::internal(e.to_string()))
 }
@@ -229,6 +258,7 @@ async fn refresh_login(
         "refresh_token": new_refresh_token,
         "Key": user.akey,
         "PrivateKey": user.private_key,
+        "AccountKeys": user.account_keys_json(),
         "Kdf": user.client_kdf_type,
         "KdfIterations": user.client_kdf_iter,
         "KdfMemory": user.client_kdf_memory,
@@ -296,6 +326,7 @@ async fn api_key_login(
         "token_type": "Bearer",
         "Key": user.akey,
         "PrivateKey": user.private_key,
+        "AccountKeys": user.account_keys_json(),
         "Kdf": user.client_kdf_type,
         "KdfIterations": user.client_kdf_iter,
         "scope": "api",
@@ -305,14 +336,14 @@ async fn api_key_login(
     Response::from_json(&response).map_err(|e| Error::internal(e.to_string()))
 }
 
-/// POST /identity/accounts/prelogin
+/// POST /identity/accounts/prelogin and /identity/accounts/prelogin/password (newer clients)
 pub async fn prelogin(mut req: Request, env: &Env) -> Result<Response> {
     let body: Value = req.json().await.map_err(|e| Error::bad_request(format!("Invalid JSON: {e}")))?;
     let email = body["email"].as_str().ok_or_else(|| Error::bad_request("email is required"))?;
 
     let d1 = env.d1("DB").map_err(|e| Error::internal(e.to_string()))?;
 
-    let response = if let Some(user) = User::find_by_email(email, &d1).await? {
+    let mut response = if let Some(user) = User::find_by_email(email, &d1).await? {
         json!({
             "kdf": user.client_kdf_type,
             "kdfIterations": user.client_kdf_iter,
@@ -329,7 +360,27 @@ pub async fn prelogin(mut req: Request, env: &Env) -> Result<Response> {
         })
     };
 
+    response["kdfSettings"] = json!({
+        "kdfType": response["kdf"],
+        "iterations": response["kdfIterations"],
+        "memory": response["kdfMemory"],
+        "parallelism": response["kdfParallelism"],
+    });
+    response["salt"] = json!(email.trim().to_lowercase());
+
     Response::from_json(&response).map_err(|e| Error::internal(e.to_string()))
+}
+
+/// POST /identity/accounts/register/send-verification-email
+///
+/// First step of the web vault signup. No verification mail is sent: a string token in the
+/// response makes the client continue straight to the "finish signup" page.
+/// The signup rules are enforced by `register` when the signup is finished.
+pub async fn send_verification_email(mut req: Request, env: &Env) -> Result<Response> {
+    let body: Value = req.json().await.map_err(|e| Error::bad_request(format!("Invalid JSON: {e}")))?;
+    body["email"].as_str().ok_or_else(|| Error::bad_request("email is required"))?;
+
+    Response::from_json(&crate::util::get_uuid()).map_err(|e| Error::internal(e.to_string()))
 }
 
 /// POST /identity/accounts/register (legacy) and POST /api/accounts/register

@@ -145,13 +145,14 @@ pub async fn accept(mut req: Request, env: &Env, ea_id: &str) -> Result<Response
 
     db::execute(
         &d1,
-        "UPDATE emergency_access SET grantee_uuid = ?1, status = ?2, updated_at = ?3 WHERE uuid = ?4 AND status = ?5",
+        "UPDATE emergency_access SET grantee_uuid = ?1, status = ?2, updated_at = ?3 WHERE uuid = ?4 AND status = ?5 AND email = ?6",
         &[
             db::val(&claims.sub),
             db::val_i32(EA_ACCEPTED),
             db::val(&util::now_utc()),
             db::val(ea_id),
             db::val_i32(EA_INVITED),
+            db::val(&claims.email),
         ],
     )
     .await?;

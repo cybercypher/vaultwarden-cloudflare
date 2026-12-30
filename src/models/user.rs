@@ -109,6 +109,39 @@ impl User {
         )
     }
 
+    /// Account key pair in the shape newer clients read. Null until the user has keys.
+    pub fn account_keys_json(&self) -> Value {
+        match (&self.private_key, &self.public_key) {
+            (Some(private_key), Some(public_key)) => serde_json::json!({
+                "publicKeyEncryptionKeyPair": {
+                    "wrappedPrivateKey": private_key,
+                    "publicKey": public_key,
+                    "signedPublicKey": Value::Null,
+                    "object": "publicKeyEncryptionKeyPair",
+                },
+                "signatureKeyPair": Value::Null,
+                "securityState": Value::Null,
+                "object": "privateKeys",
+            }),
+            _ => Value::Null,
+        }
+    }
+
+    /// How a client unlocks the vault with the master password (newer clients).
+    pub fn master_password_unlock_json(&self) -> Value {
+        serde_json::json!({
+            "kdf": {
+                "kdfType": self.client_kdf_type,
+                "iterations": self.client_kdf_iter,
+                "memory": self.client_kdf_memory,
+                "parallelism": self.client_kdf_parallelism,
+            },
+            "masterKeyEncryptedUserKey": self.akey,
+            "masterKeyWrappedUserKey": self.akey,
+            "salt": self.email.trim().to_lowercase(),
+        })
+    }
+
     /// JSON representation for Bitwarden API profile response.
     pub fn to_json(&self) -> Value {
         serde_json::json!({
@@ -123,6 +156,7 @@ impl User {
             "twoFactorEnabled": false,
             "key": self.akey,
             "privateKey": self.private_key,
+            "accountKeys": self.account_keys_json(),
             "securityStamp": self.security_stamp,
             "forcePasswordReset": false,
             "usesKeyConnector": false,
@@ -219,6 +253,13 @@ impl User {
             &[db::val(uuid)],
         )
         .await?;
+        let _ = db::execute(
+            d1,
+            "DELETE FROM groups_users WHERE users_organizations_uuid IN
+             (SELECT uuid FROM users_organizations WHERE user_uuid = ?1)",
+            &[db::val(uuid)],
+        )
+        .await;
         for table in &[
             "ciphers",
             "folders",

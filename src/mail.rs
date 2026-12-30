@@ -26,6 +26,13 @@ pub fn is_enabled(env: &Env) -> bool {
     env.var("MAIL_ENABLED").map(|v| v.to_string() == "true").unwrap_or(false)
 }
 
+/// Enabled and able to deliver: the Cloudflare backend also needs its binding.
+pub fn can_send(env: &Env) -> bool {
+    let bound =
+        || js_sys::Reflect::get(env.as_ref(), &JsValue::from_str("SEND_EMAIL")).is_ok_and(|b| !b.is_undefined());
+    is_enabled(env) && (get_backend(env) != "cloudflare" || bound())
+}
+
 fn get_from(env: &Env) -> String {
     env.var("MAIL_FROM").map(|v| v.to_string()).unwrap_or_else(|_| "vaultwarden@example.com".to_string())
 }
@@ -59,11 +66,11 @@ pub async fn send_email(env: &Env, to: &str, subject: &str, body_html: &str, bod
 }
 
 // =============================================================================
-// Cloudflare Email Workers backend (send_email binding)
+// Cloudflare Email Service backend (send_email binding)
 // =============================================================================
 
-/// Send email using Cloudflare's Email Workers send_email binding.
-/// Requires Email Routing configured on the domain.
+/// Send through the `send_email` binding. On the Workers Free plan Cloudflare only delivers
+/// to destination addresses verified in the account.
 ///
 /// wrangler.toml:
 /// ```toml
@@ -71,71 +78,33 @@ pub async fn send_email(env: &Env, to: &str, subject: &str, body_html: &str, bod
 /// name = "SEND_EMAIL"
 /// ```
 async fn send_via_cloudflare(env: &Env, to: &str, subject: &str, body_html: &str, body_text: &str) -> Result<()> {
-    let from = get_from(env);
-    let from_name = get_from_name(env);
-
-    // Build a MIME message
-    let mime_message = build_mime_message(&from, &from_name, to, subject, body_html, body_text);
-
-    // Access the send_email binding via JS interop
-    let binding = env
-        .var("__SEND_EMAIL_EXISTS") // Check if binding exists
-        .ok();
-
-    // Use the JS binding directly
-    send_email_via_binding(env, &mime_message, &from, to).await
-}
-
-/// Call the Cloudflare send_email binding via JS interop.
-async fn send_email_via_binding(env: &Env, mime_message: &str, from: &str, to: &str) -> Result<()> {
-    // The send_email binding is accessed through the environment
-    // We use wasm-bindgen to call the JS API
-    let js_env: &JsValue = env.as_ref();
-
-    let send_email_binding = js_sys::Reflect::get(js_env, &JsValue::from_str("SEND_EMAIL"))
-        .map_err(|_| Error::internal("SEND_EMAIL binding not found. Add [[send_email]] to wrangler.toml"))?;
-
-    if send_email_binding.is_undefined() || send_email_binding.is_null() {
-        return Err(Error::internal("SEND_EMAIL binding not configured. Add [[send_email]] to wrangler.toml"));
+    let missing = || Error::internal("SEND_EMAIL binding not configured. Add [[send_email]] to wrangler.toml");
+    let binding = js_sys::Reflect::get(env.as_ref(), &JsValue::from_str("SEND_EMAIL")).map_err(|_| missing())?;
+    if binding.is_undefined() || binding.is_null() {
+        return Err(missing());
     }
 
-    // Create EmailMessage object
-    let email_msg = create_email_message(from, to, mime_message)?;
+    let message = json!({
+        "from": {"email": get_from(env), "name": get_from_name(env)},
+        "to": to,
+        "subject": subject,
+        "html": body_html,
+        "text": body_text,
+    });
+    let message = js_sys::JSON::parse(&message.to_string()).map_err(|_| Error::internal("Invalid email message"))?;
 
-    // Call send on the binding
-    let send_fn = js_sys::Reflect::get(&send_email_binding, &JsValue::from_str("send"))
-        .map_err(|_| Error::internal("send_email binding has no send method"))?;
-
-    let send_fn: js_sys::Function = send_fn.dyn_into().map_err(|_| Error::internal("send is not a function"))?;
-
-    let promise = send_fn
-        .call1(&send_email_binding, &email_msg)
+    let send: js_sys::Function = js_sys::Reflect::get(&binding, &JsValue::from_str("send"))
+        .ok()
+        .and_then(|f| f.dyn_into().ok())
+        .ok_or_else(missing)?;
+    let promise: js_sys::Promise = send
+        .call1(&binding, &message)
+        .and_then(|p| p.dyn_into())
         .map_err(|e| Error::internal(format!("Email send failed: {e:?}")))?;
-
-    let promise: js_sys::Promise = promise.dyn_into().map_err(|_| Error::internal("send did not return a promise"))?;
-
     wasm_bindgen_futures::JsFuture::from(promise)
         .await
         .map_err(|e| Error::internal(format!("Email send failed: {e:?}")))?;
-
     Ok(())
-}
-
-fn create_email_message(from: &str, to: &str, mime_content: &str) -> Result<JsValue> {
-    // Create a JS object representing the email
-    let msg = js_sys::Object::new();
-    js_sys::Reflect::set(&msg, &"from".into(), &from.into()).map_err(|_| Error::internal("Failed to set from"))?;
-    js_sys::Reflect::set(&msg, &"to".into(), &to.into()).map_err(|_| Error::internal("Failed to set to"))?;
-
-    // Create raw MIME content as Uint8Array
-    let content = mime_content.as_bytes();
-    let array = js_sys::Uint8Array::new_with_length(content.len() as u32);
-    array.copy_from(content);
-
-    js_sys::Reflect::set(&msg, &"raw".into(), &array.into())
-        .map_err(|_| Error::internal("Failed to set raw content"))?;
-
-    Ok(msg.into())
 }
 
 // =============================================================================
@@ -273,42 +242,6 @@ async fn send_via_mailgun(env: &Env, to: &str, subject: &str, body_html: &str, b
     }
 
     Ok(())
-}
-
-// =============================================================================
-// MIME message builder
-// =============================================================================
-
-fn build_mime_message(
-    from: &str,
-    from_name: &str,
-    to: &str,
-    subject: &str,
-    body_html: &str,
-    body_text: &str,
-) -> String {
-    let boundary = format!("----=_Part_{}", crate::util::get_uuid());
-    format!(
-        "From: {from_name} <{from}>\r\n\
-         To: {to}\r\n\
-         Subject: {subject}\r\n\
-         MIME-Version: 1.0\r\n\
-         Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\
-         \r\n\
-         --{boundary}\r\n\
-         Content-Type: text/plain; charset=utf-8\r\n\
-         Content-Transfer-Encoding: quoted-printable\r\n\
-         \r\n\
-         {body_text}\r\n\
-         \r\n\
-         --{boundary}\r\n\
-         Content-Type: text/html; charset=utf-8\r\n\
-         Content-Transfer-Encoding: quoted-printable\r\n\
-         \r\n\
-         {body_html}\r\n\
-         \r\n\
-         --{boundary}--\r\n"
-    )
 }
 
 // =============================================================================
@@ -472,17 +405,28 @@ pub async fn send_org_invite(
     member_id: &str,
 ) -> Result<()> {
     let domain = get_domain(env);
+    let query = serde_urlencoded::to_string([
+        ("organizationId", org_id),
+        ("organizationUserId", member_id),
+        ("email", to),
+        ("organizationName", org_name),
+        ("token", token),
+        ("initOrganization", "false"),
+        ("orgUserHasExistingUser", "true"),
+    ])
+    .map_err(|e| Error::internal(e.to_string()))?;
+    let link = format!("{domain}/#/accept-organization/?{query}");
     let subject = &format!("Join {org_name} on Vaultwarden");
     let html = format!(
         "<html><body>\
          <p>{invited_by} has invited you to join the <strong>{org_name}</strong> organization.</p>\
-         <p><a href=\"{domain}/#/accept-organization/?organizationId={org_id}&organizationUserId={member_id}&token={token}\">Accept Invitation</a></p>\
+         <p><a href=\"{link}\">Accept Invitation</a></p>\
          <p><em>{domain}</em></p>\
          </body></html>"
     );
     let text = format!(
         "{invited_by} has invited you to join the {org_name} organization.\n\n\
-         Accept invitation: {domain}/#/accept-organization/?organizationId={org_id}&organizationUserId={member_id}&token={token}\n\n\
+         Accept invitation: {link}\n\n\
          {domain}"
     );
 

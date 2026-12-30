@@ -126,6 +126,11 @@ impl Device {
         db::query_one(d1, "SELECT * FROM devices WHERE refresh_token = ?1", &[db::val(token)]).await
     }
 
+    /// Delete every device of a user, which revokes all of their refresh tokens.
+    pub async fn delete_all_by_user(user_uuid: &str, d1: &D1Database) -> Result<()> {
+        db::execute(d1, "DELETE FROM devices WHERE user_uuid = ?1", &[db::val(user_uuid)]).await
+    }
+
     pub async fn find_by_user(user_uuid: &str, d1: &D1Database) -> Result<Vec<Device>> {
         db::query_all(d1, "SELECT * FROM devices WHERE user_uuid = ?1", &[db::val(user_uuid)]).await
     }

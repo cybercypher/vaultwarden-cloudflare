@@ -1,17 +1,29 @@
+# Template. Do not put your own domain, IDs or addresses in this file:
+# copy it to wrangler.local.toml (ignored by git), edit that, and deploy with
+#   npx wrangler deploy -c wrangler.local.toml
 name = "vaultwarden"
 main = "build/worker/shim.mjs"
 compatibility_date = "2024-12-01"
 
+# Custom domain: wrangler creates the DNS record and certificate on deploy
+# routes = [{ pattern = "vault.example.com", custom_domain = true }]
+
+# Web vault UI, not in git: the build step downloads it (see web-vault/fetch.mjs).
+[assets]
+directory = "./web-vault/build"
+
 [build]
-command = "cargo install -q worker-build && worker-build --release"
+command = "node web-vault/fetch.mjs && cargo install -q worker-build --version ~0.7 && worker-build --release"
 
 [vars]
 # Domain where this worker is deployed (e.g., "https://vaultwarden.yourdomain.workers.dev")
 DOMAIN = "https://vaultwarden.example.com"
-# Set to "true" to allow new user signups
+# Set to "false" once your own accounts exist, then deploy again
 SIGNUPS_ALLOWED = "true"
-# Password iterations for server-side hashing of the master password hash
-PASSWORD_ITERATIONS = "600000"
+# Password iterations for server-side hashing of the master password hash.
+# Low so it fits the Workers Free CPU limit (the client has already run its own
+# KDF). Raise to "600000" on a paid plan.
+PASSWORD_ITERATIONS = "100"
 # Access token validity in seconds (default 2 hours)
 ACCESS_TOKEN_VALIDITY = "7200"
 # Refresh token validity in days (default 30)
@@ -24,11 +36,29 @@ MAIL_ENABLED = "false"
 MAIL_BACKEND = "cloudflare"
 MAIL_FROM = "vaultwarden@yourdomain.com"
 MAIL_FROM_NAME = "Vaultwarden"
+# YubiKey OTP as second factor: get a client id and secret key at
+# https://upgrade.yubico.com/getapikey/, set the secret with `wrangler secret put YUBICO_SECRET_KEY`.
+# YUBICO_CLIENT_ID = ""
+# Organization event log (who did what). Costs extra D1 writes, so it is off by default.
+# ORG_EVENTS_ENABLED = "true"
+# EVENTS_DAYS_RETAIN = "90"
+# Push notifications for the mobile apps. Get a free installation id and key at
+# https://bitwarden.com/host, then: npx wrangler secret put PUSH_INSTALLATION_KEY
+# PUSH_ENABLED = "true"
+# PUSH_INSTALLATION_ID = "your-installation-id"
+# EU installations also set:
+# PUSH_RELAY_URI = "https://push.bitwarden.eu"
+# PUSH_IDENTITY_URI = "https://identity.bitwarden.eu"
 # For Mailgun backend only:
 # MAILGUN_DOMAIN = "mg.yourdomain.com"
 
 # SSO/OIDC configuration
 SSO_ENABLED = "false"
+
+# Website icons: "duckduckgo" (the Worker fetches them; DuckDuckGo sees the domain names) or "none"
+ICON_SERVICE = "duckduckgo"
+# Permanently delete trashed items after this many days. Unset keeps them until the trash is emptied.
+# TRASH_AUTO_DELETE_DAYS = "30"
 # SSO_CLIENT_ID = "vaultwarden"
 # SSO_AUTHORITY = "https://auth.example.com/realms/master"
 # CORS_ALLOWED_ORIGIN = "*"
@@ -60,7 +90,7 @@ bindings = [
 
 [[migrations]]
 tag = "v1"
-new_classes = ["NotificationHub"]
+new_sqlite_classes = ["NotificationHub"]
 
 # Cloudflare Email Workers binding (for MAIL_BACKEND = "cloudflare")
 # Requires Email Routing enabled on your domain
@@ -77,5 +107,5 @@ new_classes = ["NotificationHub"]
 #   openssl genrsa 2048 | wrangler secret put RSA_PRIVATE_KEY_PEM
 #
 # Scheduled jobs (cron triggers)
-# [triggers]
-# crons = ["0 */6 * * *"]  # Every 6 hours for cleanup jobs
+[triggers]
+crons = ["0 */6 * * *"]  # Every 6 hours for cleanup jobs

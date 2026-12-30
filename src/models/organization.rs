@@ -39,6 +39,15 @@ pub const MEMBERSHIP_ADMIN: i32 = 1;
 pub const MEMBERSHIP_USER: i32 = 2;
 pub const MEMBERSHIP_MANAGER: i32 = 3;
 
+/// Role number as current clients know it: a manager is a "custom" member.
+pub fn client_type(atype: i32) -> i32 {
+    if atype == MEMBERSHIP_MANAGER {
+        4
+    } else {
+        atype
+    }
+}
+
 impl Organization {
     pub fn new(name: String, billing_email: String) -> Self {
         Self {
@@ -51,6 +60,8 @@ impl Organization {
     }
 
     pub fn to_json(&self, membership: &Membership) -> Value {
+        // Only read by clients for "custom" members; other roles follow from `type`.
+        let custom_all = membership.atype == MEMBERSHIP_MANAGER && membership.access_all != 0;
         serde_json::json!({
             "id": self.uuid,
             "identifier": Value::Null,
@@ -75,7 +86,10 @@ impl Organization {
             "usersGetPremium": true,
             "plan": "TeamsAnnually",
             "planType": 5i32,
-            "type": membership.atype,
+            "type": client_type(membership.atype),
+            "limitCollectionCreation": true,
+            "limitCollectionDeletion": true,
+            "allowAdminAccessToAllCollectionItems": true,
             "enabled": true,
             "status": membership.status,
             "providerId": Value::Null,
@@ -90,11 +104,11 @@ impl Organization {
                 "accessEventLogs": false,
                 "accessImportExport": false,
                 "accessReports": false,
-                "createNewCollections": true,
-                "editAnyCollection": true,
-                "deleteAnyCollection": true,
-                "editAssignedCollections": true,
-                "deleteAssignedCollections": true,
+                "createNewCollections": custom_all,
+                "editAnyCollection": custom_all,
+                "deleteAnyCollection": custom_all,
+                "editAssignedCollections": false,
+                "deleteAssignedCollections": false,
                 "manageGroups": false,
                 "managePolicies": false,
                 "manageSso": false,

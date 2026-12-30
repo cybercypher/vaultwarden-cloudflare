@@ -86,8 +86,7 @@ pub async fn upload_file(mut req: Request, env: &Env, send_id: &str, file_id: &s
         return Err(Error::not_found("Send not found"));
     }
 
-    // Store file
-    let file_data = req.bytes().await.map_err(|e| Error::bad_request(e.to_string()))?;
+    let file_data = crate::api::vault::read_upload(&mut req).await?;
     let storage_key = format!("sends/{}/{}", send_id, file_id);
 
     crate::storage::put(env, &storage_key, file_data).await?;
@@ -121,6 +120,7 @@ pub async fn update(mut req: Request, env: &Env, send_id: &str) -> Result<Respon
     }
 
     let body: Value = req.json().await.map_err(|e| Error::bad_request(e.to_string()))?;
+    crate::api::policies::check_send(&claims.sub, &body, &d1).await?;
     update_send_from_data(&mut send, &body)?;
     send.revision_date = util::now_utc();
     send.save(&d1).await?;
@@ -211,10 +211,12 @@ pub async fn access(mut req: Request, env: &Env, access_id: &str) -> Result<Resp
     }
 
     // Check password
+    let limit_key = format!("send:{}:{}", send.uuid, crate::rate_limit::client_ip(&req));
     let body: Value = req.json().await.unwrap_or(json!({}));
     if send.password_hash.is_some() {
         let password =
             body["password"].as_str().ok_or_else(|| Error::bad_request("Password required for this Send"))?;
+        crate::rate_limit::hit(&d1, &limit_key).await?;
 
         if let (Some(hash), Some(salt), Some(iter)) = (&send.password_hash, &send.password_salt, send.password_iter) {
             let stored_hash = STANDARD.decode(hash).unwrap_or_default();
@@ -223,6 +225,7 @@ pub async fn access(mut req: Request, env: &Env, access_id: &str) -> Result<Resp
                 return Err(Error::unauthorized("Invalid password"));
             }
         }
+        crate::rate_limit::clear(&d1, &limit_key).await;
     }
 
     // Increment access count
@@ -251,14 +254,14 @@ pub async fn access_file(mut req: Request, env: &Env, send_id: &str, file_id: &s
         .await?
         .ok_or_else(|| Error::not_found("Send does not exist or is no longer available"))?;
 
-    if send.disabled != 0 || send.atype != 1 {
-        return Err(Error::not_found("Send does not exist or is no longer available"));
-    }
+    ensure_file_available(&send)?;
 
     // Check password
+    let limit_key = format!("send:{}:{}", send.uuid, crate::rate_limit::client_ip(&req));
     let body: Value = req.json().await.unwrap_or(json!({}));
     if send.password_hash.is_some() {
         let password = body["password"].as_str().ok_or_else(|| Error::bad_request("Password required"))?;
+        crate::rate_limit::hit(&d1, &limit_key).await?;
         if let (Some(hash), Some(salt), Some(iter)) = (&send.password_hash, &send.password_salt, send.password_iter) {
             let stored_hash = STANDARD.decode(hash).unwrap_or_default();
             let stored_salt = STANDARD.decode(salt).unwrap_or_default();
@@ -266,12 +269,20 @@ pub async fn access_file(mut req: Request, env: &Env, send_id: &str, file_id: &s
                 return Err(Error::unauthorized("Invalid password"));
             }
         }
+        crate::rate_limit::clear(&d1, &limit_key).await;
     }
 
     let domain = get_domain(env);
+    let claims = SendDownloadClaims {
+        exp: chrono::Utc::now().timestamp() + DOWNLOAD_TOKEN_SECS,
+        iss: format!("{domain}|send"),
+        sub: send_id.to_string(),
+        file: file_id.to_string(),
+    };
+    let token = auth::encode_jwt(&claims, env)?;
     let response = json!({
         "id": file_id,
-        "url": format!("{}/api/sends/{}/{}?t=send-access", domain, send_id, file_id),
+        "url": format!("{}/api/sends/{}/{}?t={}", domain, send_id, file_id, token),
         "object": "send-fileDownload",
     });
     Response::from_json(&response).map_err(|e| Error::internal(e.to_string()))
@@ -282,31 +293,22 @@ pub async fn access_file(mut req: Request, env: &Env, send_id: &str, file_id: &s
 pub async fn download_file(req: Request, env: &Env, send_id: &str, file_id: &str) -> Result<Response> {
     let d1 = env.d1("DB").map_err(|e| Error::internal(e.to_string()))?;
 
+    let url = req.url().map_err(|e| Error::internal(e.to_string()))?;
+    let token = url
+        .query_pairs()
+        .find(|(k, _)| k == "t")
+        .map(|(_, v)| v.to_string())
+        .ok_or_else(|| Error::unauthorized("Download token required"))?;
+    let claims: SendDownloadClaims = auth::decode_jwt(&token, &format!("{}|send", get_domain(env)), env)?;
+    if claims.sub != send_id || claims.file != file_id {
+        return Err(Error::unauthorized("Invalid download token"));
+    }
+
     // Validate the send is still accessible
     let send = Send::find_by_uuid(send_id, &d1)
         .await?
         .ok_or_else(|| Error::not_found("Send does not exist or is no longer available"))?;
-
-    if send.disabled != 0 || send.atype != 1 {
-        return Err(Error::not_found("Send does not exist or is no longer available"));
-    }
-    if let Some(exp) = &send.expiration_date {
-        if let Some(exp_dt) = crate::util::parse_date(exp) {
-            if exp_dt.and_utc() < chrono::Utc::now() {
-                return Err(Error::not_found("Send has expired"));
-            }
-        }
-    }
-    if let Some(del_dt) = crate::util::parse_date(&send.deletion_date) {
-        if del_dt.and_utc() < chrono::Utc::now() {
-            return Err(Error::not_found("Send has been deleted"));
-        }
-    }
-    if let Some(max) = send.max_access_count {
-        if send.access_count > max {
-            return Err(Error::not_found("Send access limit reached"));
-        }
-    }
+    ensure_file_available(&send)?;
 
     let storage_key = format!("sends/{}/{}", send_id, file_id);
     let bytes = crate::storage::get(env, &storage_key).await?.ok_or_else(|| Error::not_found("File not found"))?;
@@ -321,7 +323,34 @@ pub async fn download_file(req: Request, env: &Env, send_id: &str, file_id: &str
 // Helpers
 // ============================================================================
 
+const DOWNLOAD_TOKEN_SECS: i64 = 300;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SendDownloadClaims {
+    exp: i64,
+    iss: String,
+    sub: String, // send UUID
+    file: String,
+}
+
+/// A file Send must be enabled, unexpired, not past deletion, and within its access limit.
+fn ensure_file_available(send: &Send) -> Result<()> {
+    let now = chrono::Utc::now();
+    let past = |date: &str| util::parse_date(date).is_some_and(|d| d.and_utc() < now);
+    let unavailable = send.disabled != 0
+        || send.atype != 1
+        || send.expiration_date.as_deref().is_some_and(past)
+        || past(&send.deletion_date)
+        // `>` because access() has already counted the current visit
+        || send.max_access_count.is_some_and(|max| send.access_count > max);
+    if unavailable {
+        return Err(Error::not_found("Send does not exist or is no longer available"));
+    }
+    Ok(())
+}
+
 async fn create_send_from_data(user_uuid: &str, data: &Value, d1: &worker::D1Database) -> Result<Send> {
+    crate::api::policies::check_send(user_uuid, data, d1).await?;
     let atype = data["type"].as_i64().ok_or_else(|| Error::bad_request("type required"))? as i32;
     let name = data["name"].as_str().ok_or_else(|| Error::bad_request("name required"))?;
     let key = data["key"].as_str().ok_or_else(|| Error::bad_request("key required"))?;
@@ -410,7 +439,8 @@ fn update_send_from_data(send: &mut Send, data: &Value) -> Result<()> {
 }
 
 fn set_send_password(send: &mut Send, password: &str) {
-    const PASSWORD_ITER: i32 = 100_000;
+    // The client already stretches the Send password; keep CPU within Workers Free.
+    const PASSWORD_ITER: i32 = 100;
     let salt = crypto::get_random_bytes::<64>();
     let hash = crypto::hash_password(password.as_bytes(), &salt, PASSWORD_ITER as u32);
     send.password_hash = Some(STANDARD.encode(&hash));

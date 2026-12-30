@@ -75,20 +75,13 @@ cat > "${BUILD_DIR}/_headers" << EOF
   Access-Control-Allow-Headers: Content-Type
 EOF
 
-# Copy admin panel HTML
-cp "${SCRIPT_DIR}/admin.html" "${BUILD_DIR}/admin/index.html" 2>/dev/null || {
-  mkdir -p "${BUILD_DIR}/admin"
-  cp "${SCRIPT_DIR}/admin.html" "${BUILD_DIR}/admin/index.html"
-}
-echo "  Copied admin panel"
-
 # Create a _redirects file to proxy API requests to the Worker
 # CF Pages supports proxying via _redirects with 200 status (rewrite)
-# Note: /admin is served from Pages (the HTML), /admin/* API calls proxy to Worker
 cat > "${BUILD_DIR}/_redirects" << EOF
 /api/* ${WORKER_URL}/api/:splat 200
 /identity/* ${WORKER_URL}/identity/:splat 200
 /notifications/* ${WORKER_URL}/notifications/:splat 200
+/admin ${WORKER_URL}/admin 200
 /admin/users/* ${WORKER_URL}/admin/users/:splat 200
 /admin/organizations/* ${WORKER_URL}/admin/organizations/:splat 200
 /admin/diagnostics/* ${WORKER_URL}/admin/diagnostics/:splat 200
@@ -101,8 +94,6 @@ cat > "${BUILD_DIR}/_redirects" << EOF
 /attachments/* ${WORKER_URL}/attachments/:splat 200
 /alive ${WORKER_URL}/alive 200
 EOF
-# Note: POST /admin (login API) is proxied because _redirects applies to all methods
-# when no static file matches. GET /admin serves admin/index.html (static file priority).
 
 echo "  Created _redirects to proxy API calls to ${WORKER_URL}"
 

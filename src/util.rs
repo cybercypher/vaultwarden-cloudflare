@@ -1,9 +1,10 @@
 use chrono::NaiveDateTime;
 use uuid::Uuid;
 
-/// Generate a new UUID v4 string (lowercase, no hyphens).
+/// Generate a new UUID v4 string (lowercase, hyphenated).
+/// Bitwarden clients reject user IDs that are not in this GUID form.
 pub fn get_uuid() -> String {
-    Uuid::new_v4().to_string().replace('-', "")
+    Uuid::new_v4().to_string()
 }
 
 /// Format a NaiveDateTime as an ISO 8601 string with Z suffix (what Bitwarden clients expect).

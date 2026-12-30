@@ -5,6 +5,8 @@ use worker::Response;
 pub struct Error {
     pub message: String,
     pub status: u16,
+    /// Sent as-is instead of the standard error body.
+    pub body: Option<Box<serde_json::Value>>,
 }
 
 impl Error {
@@ -12,6 +14,16 @@ impl Error {
         Self {
             message: message.into(),
             status,
+            body: None,
+        }
+    }
+
+    pub fn with_body(body: serde_json::Value, status: u16) -> Self {
+        let message = body["error_description"].as_str().unwrap_or_default().to_string();
+        Self {
+            message,
+            status,
+            body: Some(Box::new(body)),
         }
     }
 
@@ -32,13 +44,15 @@ impl Error {
     }
 
     pub fn into_response(self) -> Response {
-        let body = json!({
-            "error": self.message,
-            "error_description": self.message,
-            "ErrorModel": {
-                "Message": self.message,
-                "Object": "error"
-            }
+        let body = self.body.map(|b| *b).unwrap_or_else(|| {
+            json!({
+                "error": self.message,
+                "error_description": self.message,
+                "ErrorModel": {
+                    "Message": self.message,
+                    "Object": "error"
+                }
+            })
         });
         let mut resp =
             Response::from_json(&body).unwrap_or_else(|_| Response::error(&self.message, self.status).unwrap());
